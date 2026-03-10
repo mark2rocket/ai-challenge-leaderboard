@@ -1,12 +1,5 @@
-import { createClient } from '@supabase/supabase-js';
 import { NextRequest, NextResponse } from 'next/server';
-
-function getSupabase() {
-  return createClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.SUPABASE_SERVICE_ROLE_KEY!
-  );
-}
+import { sql } from '@/lib/db';
 
 interface DailyRecord {
   date: string;
@@ -15,8 +8,6 @@ interface DailyRecord {
   session_count: number;
   usage_minutes: number;
 }
-
-type MetricKey = 'total_tokens' | 'estimated_cost_usd' | 'session_count' | 'usage_minutes';
 
 interface MetricSummary {
   total_tokens: number;
@@ -42,179 +33,214 @@ interface ProfileResponse {
   daily_records: DailyRecord[];
 }
 
-async function getUserRank(
-  userId: string,
-  metric: MetricKey,
-  period: 'today' | 'all'
-): Promise<number | null> {
-  const supabase = getSupabase();
-  let query = supabase
-    .from('records')
-    .select(`user_id, ${metric}`);
-
-  if (period === 'today') {
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
-    query = query.gte('period_start', todayStart.toISOString());
-  }
-
-  const { data, error } = await query;
-  if (error || !data) return null;
-
-  const totals = new Map<string, number>();
-  for (const row of data) {
-    const val = Number((row as Record<string, unknown>)[metric] ?? 0);
-    totals.set(row.user_id, (totals.get(row.user_id) ?? 0) + val);
-  }
-
-  const sorted = Array.from(totals.entries()).sort((a, b) => b[1] - a[1]);
-  const rank = sorted.findIndex(([id]) => id === userId);
-  return rank >= 0 ? rank + 1 : null;
-}
-
 export async function GET(
   _request: NextRequest,
   { params }: { params: Promise<{ nickname: string }> }
 ) {
   const { nickname } = await params;
 
-  const supabase = getSupabase();
+  try {
+    // 사용자 조회
+    const userResult = await sql`
+      SELECT id, nickname, platform, created_at, last_synced_at
+      FROM users
+      WHERE nickname = ${nickname} AND is_active = true
+      LIMIT 1
+    `;
 
-  // 사용자 조회
-  const { data: user, error: userError } = await supabase
-    .from('users')
-    .select('id, nickname, platform, created_at, last_synced_at')
-    .eq('nickname', nickname)
-    .eq('is_active', true)
-    .maybeSingle();
+    if (userResult.rows.length === 0) {
+      return NextResponse.json(
+        { error: 'NOT_FOUND', message: '존재하지 않는 사용자입니다.' },
+        { status: 404 }
+      );
+    }
 
-  if (userError) {
-    console.error('DB user fetch error:', userError);
-    return NextResponse.json(
-      { error: 'INTERNAL_ERROR', message: '서버 오류가 발생했습니다.' },
-      { status: 500 }
+    const user = userResult.rows[0];
+    const userId = user.id as string;
+
+    const now = new Date();
+    const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+    const todayStart = new Date(now);
+    todayStart.setHours(0, 0, 0, 0);
+
+    // 최근 7일 records 조회
+    const recordsResult = await sql`
+      SELECT period_start, total_tokens, estimated_cost_usd, session_count, usage_minutes,
+             input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
+      FROM records
+      WHERE user_id = ${userId} AND period_start >= ${sevenDaysAgo.toISOString()}
+      ORDER BY period_start ASC
+    `;
+
+    const allRecords = recordsResult.rows;
+
+    // 일별 집계
+    const dailyMap = new Map<string, DailyRecord>();
+    for (const rec of allRecords) {
+      // Neon은 TIMESTAMPTZ를 Date 객체로 반환하므로 ISO 문자열로 변환
+      const periodStartStr = rec.period_start instanceof Date
+        ? rec.period_start.toISOString()
+        : String(rec.period_start);
+      const date = periodStartStr.slice(0, 10); // YYYY-MM-DD
+      const existing = dailyMap.get(date) ?? {
+        date,
+        total_tokens: 0,
+        estimated_cost_usd: 0,
+        session_count: 0,
+        usage_minutes: 0,
+      };
+      dailyMap.set(date, {
+        date,
+        total_tokens: existing.total_tokens + Number(rec.total_tokens ?? 0),
+        estimated_cost_usd:
+          existing.estimated_cost_usd + Number(rec.estimated_cost_usd ?? 0),
+        session_count: existing.session_count + Number(rec.session_count ?? 0),
+        usage_minutes: existing.usage_minutes + Number(rec.usage_minutes ?? 0),
+      });
+    }
+
+    const daily_records = Array.from(dailyMap.values()).sort((a, b) =>
+      a.date.localeCompare(b.date)
     );
-  }
 
-  if (!user) {
-    return NextResponse.json(
-      { error: 'NOT_FOUND', message: '존재하지 않는 사용자입니다.' },
-      { status: 404 }
-    );
-  }
-
-  const now = new Date();
-  const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-  const todayStart = new Date(now);
-  todayStart.setHours(0, 0, 0, 0);
-
-  // 최근 7일 records 조회
-  const { data: records, error: recordsError } = await supabase
-    .from('records')
-    .select(
-      'period_start, total_tokens, estimated_cost_usd, session_count, usage_minutes, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens'
-    )
-    .eq('user_id', user.id)
-    .gte('period_start', sevenDaysAgo.toISOString())
-    .order('period_start', { ascending: true });
-
-  if (recordsError) {
-    console.error('DB records fetch error:', recordsError);
-    return NextResponse.json(
-      { error: 'INTERNAL_ERROR', message: '서버 오류가 발생했습니다.' },
-      { status: 500 }
-    );
-  }
-
-  const allRecords = records ?? [];
-
-  // 일별 집계 (date_trunc('day', period_start) GROUP BY)
-  const dailyMap = new Map<string, DailyRecord>();
-  for (const rec of allRecords) {
-    const date = rec.period_start.slice(0, 10); // YYYY-MM-DD
-    const existing = dailyMap.get(date) ?? {
-      date,
-      total_tokens: 0,
-      estimated_cost_usd: 0,
-      session_count: 0,
-      usage_minutes: 0,
-    };
-    dailyMap.set(date, {
-      date,
-      total_tokens: existing.total_tokens + Number(rec.total_tokens ?? 0),
-      estimated_cost_usd:
-        existing.estimated_cost_usd + Number(rec.estimated_cost_usd ?? 0),
-      session_count: existing.session_count + Number(rec.session_count ?? 0),
-      usage_minutes: existing.usage_minutes + Number(rec.usage_minutes ?? 0),
+    // 오늘 데이터
+    const todayRecords = allRecords.filter((r) => {
+      const ps = r.period_start instanceof Date
+        ? r.period_start.toISOString()
+        : String(r.period_start);
+      return ps >= todayStart.toISOString();
     });
+
+    const todaySummary = todayRecords.reduce<MetricSummary>(
+      (acc, r) => ({
+        total_tokens: acc.total_tokens + Number(r.total_tokens ?? 0),
+        estimated_cost_usd: acc.estimated_cost_usd + Number(r.estimated_cost_usd ?? 0),
+        session_count: acc.session_count + Number(r.session_count ?? 0),
+        usage_minutes: acc.usage_minutes + Number(r.usage_minutes ?? 0),
+      }),
+      { total_tokens: 0, estimated_cost_usd: 0, session_count: 0, usage_minutes: 0 }
+    );
+
+    // 7일 합산
+    const sevenDayTotal = allRecords.reduce<MetricSummary>(
+      (acc, r) => ({
+        total_tokens: acc.total_tokens + Number(r.total_tokens ?? 0),
+        estimated_cost_usd: acc.estimated_cost_usd + Number(r.estimated_cost_usd ?? 0),
+        session_count: acc.session_count + Number(r.session_count ?? 0),
+        usage_minutes: acc.usage_minutes + Number(r.usage_minutes ?? 0),
+      }),
+      { total_tokens: 0, estimated_cost_usd: 0, session_count: 0, usage_minutes: 0 }
+    );
+
+    // 7일 평균
+    const dayCount = Math.max(daily_records.length, 1);
+    const sevenDayAvg = {
+      total_tokens: sevenDayTotal.total_tokens / dayCount,
+      estimated_cost_usd: sevenDayTotal.estimated_cost_usd / dayCount,
+      session_count: sevenDayTotal.session_count / dayCount,
+      usage_minutes: sevenDayTotal.usage_minutes / dayCount,
+    };
+
+    // 순위 계산: CTE + RANK() OVER 기반 2개 쿼리 (기존 8개 개별 쿼리 → N+1 제거)
+    const todayRanksResult = await sql`
+      WITH user_totals AS (
+        SELECT
+          user_id,
+          SUM(total_tokens) AS total_tokens,
+          SUM(estimated_cost_usd) AS estimated_cost_usd,
+          SUM(session_count) AS session_count,
+          SUM(usage_minutes) AS usage_minutes
+        FROM records
+        WHERE period_start >= ${todayStart.toISOString()}
+        GROUP BY user_id
+      ),
+      ranked AS (
+        SELECT
+          user_id,
+          RANK() OVER (ORDER BY total_tokens DESC) AS rank_total_tokens,
+          RANK() OVER (ORDER BY estimated_cost_usd DESC) AS rank_estimated_cost_usd,
+          RANK() OVER (ORDER BY session_count DESC) AS rank_session_count,
+          RANK() OVER (ORDER BY usage_minutes DESC) AS rank_usage_minutes
+        FROM user_totals
+      )
+      SELECT
+        rank_total_tokens,
+        rank_estimated_cost_usd,
+        rank_session_count,
+        rank_usage_minutes
+      FROM ranked
+      WHERE user_id = ${userId}
+    `;
+
+    const allTimeRanksResult = await sql`
+      WITH user_totals AS (
+        SELECT
+          user_id,
+          SUM(total_tokens) AS total_tokens,
+          SUM(estimated_cost_usd) AS estimated_cost_usd,
+          SUM(session_count) AS session_count,
+          SUM(usage_minutes) AS usage_minutes
+        FROM records
+        GROUP BY user_id
+      ),
+      ranked AS (
+        SELECT
+          user_id,
+          RANK() OVER (ORDER BY total_tokens DESC) AS rank_total_tokens,
+          RANK() OVER (ORDER BY estimated_cost_usd DESC) AS rank_estimated_cost_usd,
+          RANK() OVER (ORDER BY session_count DESC) AS rank_session_count,
+          RANK() OVER (ORDER BY usage_minutes DESC) AS rank_usage_minutes
+        FROM user_totals
+      )
+      SELECT
+        rank_total_tokens,
+        rank_estimated_cost_usd,
+        rank_session_count,
+        rank_usage_minutes
+      FROM ranked
+      WHERE user_id = ${userId}
+    `;
+
+    const todayRow = todayRanksResult.rows[0] ?? null;
+    const allTimeRow = allTimeRanksResult.rows[0] ?? null;
+
+    const ranks = {
+      total_tokens: {
+        today: todayRow ? Number(todayRow.rank_total_tokens) : null,
+        all_time: allTimeRow ? Number(allTimeRow.rank_total_tokens) : null,
+      },
+      estimated_cost_usd: {
+        today: todayRow ? Number(todayRow.rank_estimated_cost_usd) : null,
+        all_time: allTimeRow ? Number(allTimeRow.rank_estimated_cost_usd) : null,
+      },
+      session_count: {
+        today: todayRow ? Number(todayRow.rank_session_count) : null,
+        all_time: allTimeRow ? Number(allTimeRow.rank_session_count) : null,
+      },
+      usage_minutes: {
+        today: todayRow ? Number(todayRow.rank_usage_minutes) : null,
+        all_time: allTimeRow ? Number(allTimeRow.rank_usage_minutes) : null,
+      },
+    };
+
+    const response: ProfileResponse = {
+      nickname: user.nickname as string,
+      registered_at: user.created_at as string,
+      ranks,
+      summary: {
+        today: todaySummary,
+        "7d_total": sevenDayTotal,
+        "7d_avg": sevenDayAvg,
+      },
+      daily_records,
+    };
+
+    return NextResponse.json(response);
+  } catch (e: unknown) {
+    console.error('DB error:', e);
+    return NextResponse.json(
+      { error: 'INTERNAL_ERROR', message: '서버 오류가 발생했습니다.' },
+      { status: 500 }
+    );
   }
-
-  const daily_records = Array.from(dailyMap.values()).sort((a, b) =>
-    a.date.localeCompare(b.date)
-  );
-
-  // 오늘 데이터
-  const todayRecords = allRecords.filter(
-    (r) => r.period_start >= todayStart.toISOString()
-  );
-
-  const todaySummary = todayRecords.reduce(
-    (acc, r) => ({
-      total_tokens: acc.total_tokens + Number(r.total_tokens ?? 0),
-      estimated_cost_usd: acc.estimated_cost_usd + Number(r.estimated_cost_usd ?? 0),
-      session_count: acc.session_count + Number(r.session_count ?? 0),
-      usage_minutes: acc.usage_minutes + Number(r.usage_minutes ?? 0),
-    }),
-    { total_tokens: 0, estimated_cost_usd: 0, session_count: 0, usage_minutes: 0 }
-  );
-
-  // 7일 합산
-  const sevenDayTotal = allRecords.reduce(
-    (acc, r) => ({
-      total_tokens: acc.total_tokens + Number(r.total_tokens ?? 0),
-      estimated_cost_usd: acc.estimated_cost_usd + Number(r.estimated_cost_usd ?? 0),
-      session_count: acc.session_count + Number(r.session_count ?? 0),
-      usage_minutes: acc.usage_minutes + Number(r.usage_minutes ?? 0),
-    }),
-    { total_tokens: 0, estimated_cost_usd: 0, session_count: 0, usage_minutes: 0 }
-  );
-
-  // 7일 평균 (일별 기준)
-  const dayCount = Math.max(daily_records.length, 1);
-  const sevenDayAvg = {
-    total_tokens: sevenDayTotal.total_tokens / dayCount,
-    estimated_cost_usd: sevenDayTotal.estimated_cost_usd / dayCount,
-    session_count: sevenDayTotal.session_count / dayCount,
-    usage_minutes: sevenDayTotal.usage_minutes / dayCount,
-  };
-
-  // 4개 메트릭 × 2개 기간 = 8개 순위 병렬 계산
-  const metrics: MetricKey[] = ['total_tokens', 'estimated_cost_usd', 'session_count', 'usage_minutes'];
-  const rankResults = await Promise.all(
-    metrics.flatMap((m) => [
-      getUserRank(user.id, m, 'today'),
-      getUserRank(user.id, m, 'all'),
-    ])
-  );
-
-  const ranks = {
-    total_tokens:       { today: rankResults[0], all_time: rankResults[1] },
-    estimated_cost_usd: { today: rankResults[2], all_time: rankResults[3] },
-    session_count:      { today: rankResults[4], all_time: rankResults[5] },
-    usage_minutes:      { today: rankResults[6], all_time: rankResults[7] },
-  };
-
-  const response: ProfileResponse = {
-    nickname: user.nickname,
-    registered_at: user.created_at,
-    ranks,
-    summary: {
-      today: todaySummary,
-      "7d_total": sevenDayTotal,
-      "7d_avg": sevenDayAvg,
-    },
-    daily_records,
-  };
-
-  return NextResponse.json(response);
 }

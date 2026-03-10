@@ -1,13 +1,6 @@
-import { createClient } from '@supabase/supabase-js';
 import { createHash, randomUUID } from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
-
-function getSupabase() {
-  return createClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.SUPABASE_SERVICE_ROLE_KEY!
-  );
-}
+import { sql } from '@/lib/db';
 
 const NICKNAME_REGEX = /^[a-zA-Z0-9_-]+$/;
 
@@ -47,63 +40,51 @@ export async function POST(request: NextRequest) {
   const validPlatforms = ['darwin', 'linux', 'win32'];
   const normalizedPlatform = validPlatforms.includes(platform) ? platform : 'darwin';
 
-  const supabase = getSupabase();
-
   // 닉네임 중복 확인
-  const { data: existing, error: fetchError } = await supabase
-    .from('users')
-    .select('id')
-    .eq('nickname', nickname)
-    .maybeSingle();
+  try {
+    const existing = await sql`
+      SELECT id FROM users WHERE nickname = ${nickname} LIMIT 1
+    `;
 
-  if (fetchError) {
-    console.error('DB fetch error:', fetchError);
-    return NextResponse.json(
-      { error: 'INTERNAL_ERROR', message: '서버 오류가 발생했습니다.' },
-      { status: 500 }
-    );
-  }
-
-  if (existing) {
-    return NextResponse.json(
-      { error: 'NICKNAME_TAKEN', message: '이미 사용 중인 닉네임입니다.' },
-      { status: 400 }
-    );
-  }
-
-  // API 키 생성 및 해시
-  const api_key = randomUUID();
-  const api_key_hash = createHash('sha256').update(api_key).digest('hex');
-
-  // DB 저장
-  const { error: insertError } = await supabase.from('users').insert({
-    nickname,
-    api_key_hash,
-    platform: normalizedPlatform,
-  });
-
-  if (insertError) {
-    // 동시 요청으로 인한 중복 에러 처리
-    if (insertError.code === '23505') {
+    if (existing.rows.length > 0) {
       return NextResponse.json(
         { error: 'NICKNAME_TAKEN', message: '이미 사용 중인 닉네임입니다.' },
         { status: 400 }
       );
     }
-    console.error('DB insert error:', insertError);
+
+    // API 키 생성 및 해시
+    const api_key = randomUUID();
+    const api_key_hash = createHash('sha256').update(api_key).digest('hex');
+
+    // DB 저장
+    await sql`
+      INSERT INTO users (nickname, api_key_hash, platform)
+      VALUES (${nickname}, ${api_key_hash}, ${normalizedPlatform})
+    `;
+
+    return NextResponse.json(
+      {
+        api_key,
+        nickname,
+        registered_at: new Date().toISOString(),
+        leaderboard_url: 'https://ai-challenge-leaderboard.vercel.app',
+      },
+      { status: 201 }
+    );
+  } catch (e: unknown) {
+    const err = e as { code?: string };
+    // 동시 요청으로 인한 중복 에러 처리
+    if (err.code === '23505') {
+      return NextResponse.json(
+        { error: 'NICKNAME_TAKEN', message: '이미 사용 중인 닉네임입니다.' },
+        { status: 400 }
+      );
+    }
+    console.error('DB error:', e);
     return NextResponse.json(
       { error: 'INTERNAL_ERROR', message: '서버 오류가 발생했습니다.' },
       { status: 500 }
     );
   }
-
-  return NextResponse.json(
-    {
-      api_key,
-      nickname,
-      registered_at: new Date().toISOString(),
-      leaderboard_url: 'https://ai-challenge-leaderboard.vercel.app',
-    },
-    { status: 201 }
-  );
 }
